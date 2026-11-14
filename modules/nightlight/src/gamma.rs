@@ -1,8 +1,15 @@
 //! The screens' gamma through `wlr-gamma-control-unstable-v1`, on a Wayland
 //! connection of the module's own: a gamma control for every output while
-//! the light is warm, set from [`crate::color::ramps`], and none at
-//! daylight. Destroying a control gives the output its own gamma back, so
-//! the screens return to normal when Mochi stops, even if it crashes.
+//! the light is warm or the output has a [`Level`] of its own, set from
+//! [`crate::color::ramps`], and none otherwise. Destroying a control gives
+//! the output its own gamma back, so the screens return to normal when
+//! Mochi stops, even if it crashes.
+//!
+//! Night light is the only client in Mochi that asks for gamma: the gamma
+//! plugin's levels come here with `screen`. On Hyprland a refused request
+//! stays registered against the output and blocks it for every client
+//! until the compositor restarts, so two clients must never ask for the
+//! same output.
 //!
 //! Outputs plugged in later get the same temperature. Virtual outputs,
 //! like the share module's, have no gamma and are left out. A compositor
@@ -28,25 +35,52 @@ use wayland_protocols_wlr::gamma_control::v1::client::{
     zwlr_gamma_control_v1::{self, ZwlrGammaControlV1},
 };
 
-use crate::color;
+use crate::color::{self, Level};
 
-/// Sets the temperature: `None` gives the screens their own gamma back.
+#[derive(Debug)]
+enum Request {
+    /// The temperature: `None` for daylight.
+    Kelvin(Option<u32>),
+    /// One output's own level, by its connector name.
+    Level(String, Level),
+}
+
+/// What the Wayland side tells the module.
+#[derive(Debug)]
+pub enum Note {
+    /// Night light's problem, to show.
+    Problem(String),
+    /// The screens whose gamma the compositor refused, by connector name,
+    /// each time that changes.
+    Refused(Vec<String>),
+}
+
 #[derive(Debug)]
 pub struct Gamma {
-    requests: mpsc::UnboundedSender<Option<u32>>,
+    requests: mpsc::UnboundedSender<Request>,
 }
 
 impl Gamma {
+    /// Sets the temperature: `None` gives the screens their own gamma back,
+    /// except for the levels.
     pub fn set(&self, kelvin: Option<u32>) -> Result<(), String> {
+        self.send(Request::Kelvin(kelvin))
+    }
+
+    /// Sets an output's own luminosity and gamma, on top of the warmth.
+    pub fn level(&self, output: String, level: Level) -> Result<(), String> {
+        self.send(Request::Level(output, level))
+    }
+
+    fn send(&self, request: Request) -> Result<(), String> {
         self.requests
-            .send(kelvin)
+            .send(request)
             .map_err(|_| "lost the night light's Wayland connection".to_owned())
     }
 }
 
-/// Connects, and sends a problem to `problems` when an output's gamma
-/// can't be set.
-pub fn start(problems: mpsc::UnboundedSender<String>) -> Result<Gamma, String> {
+/// Connects, and tells `notes` when an output's gamma can't be set.
+pub fn start(notes: mpsc::UnboundedSender<Note>) -> Result<Gamma, String> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("cannot connect to the Wayland display: {error}"))?;
     let (globals, queue) = registry_queue_init::<Client>(&connection)
@@ -59,8 +93,10 @@ pub fn start(problems: mpsc::UnboundedSender<String>) -> Result<Gamma, String> {
         manager,
         outputs: HashMap::new(),
         kelvin: None,
-        problems,
+        levels: HashMap::new(),
+        notes,
         lost: false,
+        refused: Vec::new(),
     };
     globals.contents().with_list(|list| {
         for global in list {
@@ -78,7 +114,7 @@ async fn run(
     connection: Connection,
     mut queue: EventQueue<Client>,
     mut client: Client,
-    mut requests: mpsc::UnboundedReceiver<Option<u32>>,
+    mut requests: mpsc::UnboundedReceiver<Request>,
 ) {
     let socket = match AsyncFd::new(Socket(connection.backend().poll_fd().as_raw_fd())) {
         Ok(socket) => socket,
@@ -93,6 +129,7 @@ async fn run(
             tracing::error!(%error, "lost the night light's Wayland connection");
             return;
         }
+        client.note_refused();
         if let Err(error) = queue.flush() {
             tracing::error!(%error, "lost the night light's Wayland connection");
             return;
@@ -108,7 +145,7 @@ async fn run(
                     Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
                     Err(error) => {
                         tracing::error!(%error, "lost the night light's Wayland connection");
-                        let _ = client.problems.send(error.to_string());
+                        let _ = client.notes.send(Note::Problem(error.to_string()));
                         return;
                     }
                 }
@@ -117,7 +154,7 @@ async fn run(
             request = requests.recv() => {
                 drop(guard);
                 match request {
-                    Some(kelvin) => {
+                    Some(Request::Kelvin(kelvin)) => {
                         client.kelvin = kelvin;
                         client.lost = false;
                         // Another night light may have let go since.
@@ -125,6 +162,32 @@ async fn run(
                             output.refused = false;
                         }
                         client.apply_all(&handle);
+                    }
+                    // A slider sends many: a refused output isn't asked
+                    // again for each.
+                    Some(Request::Level(name, level)) => {
+                        if level.adjusted() {
+                            client.levels.insert(name.clone(), level);
+                        } else {
+                            client.levels.remove(&name);
+                        }
+                        let daylight = !client
+                            .kelvin
+                            .is_some_and(|kelvin| kelvin < color::NEUTRAL);
+                        let mut globals = Vec::new();
+                        for (global, output) in &mut client.outputs {
+                            if output.name.as_deref() == Some(&name) {
+                                // Back to normal at daylight, it asks for
+                                // nothing, so nothing is refused.
+                                if daylight && !level.adjusted() {
+                                    output.refused = false;
+                                }
+                                globals.push(*global);
+                            }
+                        }
+                        for global in globals {
+                            client.apply(global, &handle);
+                        }
                     }
                     // Dropping the controls with the connection restores
                     // the screens.
@@ -171,12 +234,31 @@ struct Client {
     /// By the output's global name.
     outputs: HashMap<u32, Output>,
     kelvin: Option<u32>,
-    problems: mpsc::UnboundedSender<String>,
+    /// Outputs' own levels, by connector name.
+    levels: HashMap<String, Level>,
+    notes: mpsc::UnboundedSender<Note>,
     /// A control failed since the last request: said once, not per output.
     lost: bool,
+    /// The refused screens last said.
+    refused: Vec<String>,
 }
 
 impl Client {
+    /// Says which screens the compositor refused, when that changed.
+    fn note_refused(&mut self) {
+        let mut refused: Vec<String> = self
+            .outputs
+            .values()
+            .filter(|output| output.refused && output.ready && !output.is_virtual())
+            .filter_map(|output| output.name.clone())
+            .collect();
+        refused.sort();
+        if refused != self.refused {
+            self.refused = refused.clone();
+            let _ = self.notes.send(Note::Refused(refused));
+        }
+    }
+
     fn add_output(
         &mut self,
         registry: &wl_registry::WlRegistry,
@@ -210,8 +292,8 @@ impl Client {
         }
     }
 
-    /// Brings one output to the temperature: a control and its table when
-    /// warm, no control at daylight.
+    /// Brings one output to the temperature and its level: a control and
+    /// its table when warm or adjusted, no control otherwise.
     fn apply(&mut self, name: u32, handle: &QueueHandle<Self>) {
         let Some(output) = self.outputs.get_mut(&name) else {
             return;
@@ -219,13 +301,21 @@ impl Client {
         if !output.ready || output.is_virtual() || output.refused {
             return;
         }
-        let Some(kelvin) = self.kelvin.filter(|kelvin| *kelvin < color::NEUTRAL) else {
+        let level = output
+            .name
+            .as_ref()
+            .and_then(|screen| self.levels.get(screen))
+            .copied()
+            .unwrap_or(Level::NORMAL);
+        let warm = self.kelvin.filter(|kelvin| *kelvin < color::NEUTRAL);
+        if warm.is_none() && !level.adjusted() {
             if let Some(control) = output.control.take() {
                 control.destroy();
             }
             output.size = None;
             return;
-        };
+        }
+        let kelvin = warm.unwrap_or(color::NEUTRAL);
         let Some(control) = &output.control else {
             // The size comes back as an event, which applies the table.
             output.control = Some(self.manager.get_gamma_control(&output.output, handle, name));
@@ -234,15 +324,20 @@ impl Client {
         let Some(size) = output.size else {
             return;
         };
-        if let Err(error) = set_table(control, size, kelvin) {
+        if let Err(error) = set_table(control, size, kelvin, level) {
             tracing::warn!(%error, "cannot set an output's gamma");
         }
     }
 }
 
 /// Hands the compositor the table in a memfd.
-fn set_table(control: &ZwlrGammaControlV1, size: usize, kelvin: u32) -> std::io::Result<()> {
-    let table = color::ramps(size, kelvin);
+fn set_table(
+    control: &ZwlrGammaControlV1,
+    size: usize,
+    kelvin: u32,
+    level: Level,
+) -> std::io::Result<()> {
+    let table = color::ramps(size, kelvin, level);
     let bytes: Vec<u8> = table.iter().flat_map(|step| step.to_ne_bytes()).collect();
     // SAFETY: the name is a valid C string, and memfd_create returns a new
     // descriptor or -1.
@@ -366,9 +461,9 @@ impl Dispatch<ZwlrGammaControlV1, u32> for Client {
                     );
                 } else if !client.lost {
                     client.lost = true;
-                    let _ = client.problems.send(
+                    let _ = client.notes.send(Note::Problem(
                         "the compositor refused the screens' gamma: another night light, like wlsunset or hyprsunset, may hold it".to_owned(),
-                    );
+                    ));
                 }
             }
             _ => {}

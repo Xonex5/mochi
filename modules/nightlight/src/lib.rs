@@ -7,6 +7,10 @@
 //! or off by hand while a schedule runs lasts until the schedule changes
 //! next. The control center has a tile for it.
 //!
+//! It also holds each screen's own luminosity and gamma, which the gamma
+//! plugin sets with `screen`: the compositor gives each screen's gamma to one
+//! client, so night light applies both in one table.
+//!
 //! Settings in `config.toml`, all optional:
 //!
 //! ```toml
@@ -194,6 +198,13 @@ impl Module for Nightlight {
                 "Set the night's temperature until mochid restarts",
             )
             .arg(ArgSpec::string("kelvin", "From 1000 to 6000, like 3500")),
+            ActionSpec::new(
+                "screen",
+                "Set a screen's own luminosity and gamma, on top of the warmth",
+            )
+            .arg(ArgSpec::string("output", "Its connector, like DP-2").source("output"))
+            .arg(ArgSpec::float("luminosity", "From 0.05 to 1; 1 is its own"))
+            .arg(ArgSpec::float("gamma", "From 0.5 to 5; 1 is its own")),
             ActionSpec::new("status", "Print whether it's on, and how warm"),
         ]
     }
@@ -216,6 +227,7 @@ impl Module for Nightlight {
                 problem: gamma
                     .is_none()
                     .then(|| "the compositor doesn't let Mochi set the gamma".to_owned()),
+                refused: Vec::new(),
                 gamma,
                 forced: None,
                 applied: NEUTRAL,
@@ -235,9 +247,14 @@ impl Module for Nightlight {
                     },
                     _ = tick.tick() => state.update(&ctx, false),
                     _ = slide.tick(), if state.slide.is_some() => state.step(&ctx),
-                    Some(problem) = reported.recv() => {
-                        tracing::warn!(%problem, "night light");
-                        state.problem = Some(problem);
+                    Some(note) = reported.recv() => {
+                        match note {
+                            gamma::Note::Problem(problem) => {
+                                tracing::warn!(%problem, "night light");
+                                state.problem = Some(problem);
+                            }
+                            gamma::Note::Refused(screens) => state.refused = screens,
+                        }
                         state.publish(&ctx);
                     }
                 }
@@ -253,6 +270,8 @@ struct State {
     kelvin: u32,
     gamma: Option<gamma::Gamma>,
     problem: Option<String>,
+    /// Screens whose gamma the compositor refused, by connector name.
+    refused: Vec<String>,
     /// On or off by hand, and whether the schedule said night then: it
     /// lasts until the schedule says otherwise.
     forced: Option<(bool, bool)>,
@@ -295,6 +314,11 @@ impl State {
                 .map(|kelvin| self.kelvin = kelvin)
                 .ok_or_else(|| "give a temperature from 1000 to 6000, like 3500".to_owned()),
             "status" => return command.answer(Ok(self.status())),
+            // Leaves the temperature and its problem alone.
+            "screen" => {
+                let result = self.screen(&command);
+                return command.reply(result);
+            }
             other => Err(format!("nightlight has no action {other}")),
         };
         if result.is_ok() {
@@ -305,6 +329,34 @@ impl State {
             self.update(ctx, true);
         }
         command.reply(result);
+    }
+
+    /// Sets one screen's own level until mochid restarts: the gamma plugin
+    /// keeps them, and sets them again when night light starts.
+    fn screen(&self, command: &ModuleCommand) -> Result<(), String> {
+        let output = command.args.str("output").unwrap_or_default().trim();
+        if output.is_empty() {
+            return Err("name a screen, like DP-2".to_owned());
+        }
+        let luminosity = command.args.float("luminosity").unwrap_or(1.0);
+        let gamma = command.args.float("gamma").unwrap_or(1.0);
+        if !(color::LUMINOSITY_MIN..=1.0).contains(&luminosity) {
+            return Err(format!(
+                "luminosity is {luminosity}; it goes from {} to 1",
+                color::LUMINOSITY_MIN
+            ));
+        }
+        if !(color::GAMMA_MIN..=color::GAMMA_MAX).contains(&gamma) {
+            return Err(format!(
+                "gamma is {gamma}; it goes from {} to {}",
+                color::GAMMA_MIN,
+                color::GAMMA_MAX
+            ));
+        }
+        let Some(handle) = &self.gamma else {
+            return Err("the compositor doesn't let Mochi set the gamma".to_owned());
+        };
+        handle.level(output.to_owned(), color::Level { luminosity, gamma })
     }
 
     /// Whether it's on now: by hand, or by the schedule.
@@ -388,6 +440,7 @@ impl State {
             "forced": self.forced.is_some(),
             "available": self.gamma.is_some(),
             "problem": self.problem,
+            "refused": self.refused,
         })
     }
 
